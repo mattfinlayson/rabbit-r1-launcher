@@ -43,6 +43,7 @@ class MainActivity : Activity(), SensorEventListener {
         const val HOME_URL = "$ORIGIN/assets/home/index.html"
         const val DEV_URL = "http://localhost:8080/"
         const val CAMERA_URL = "$ORIGIN/apps/camera/index.html"
+        internal const val SHAKEDOWN_PACKAGE = "com.shakedown.r1"
         /** apps that use a single press themselves; elsewhere a press opens the Camera */
         val BUTTON_APPS = listOf("camera", "gemini", "hello")
         /** The launcher's photo folders inside Pictures (Memoria counts and cleans only these). */
@@ -402,6 +403,23 @@ class MainActivity : Activity(), SensorEventListener {
             row.addView(dockItem(pixel, name, go))
         }
         add("home", "Home", url.startsWith(HOME_URL)) { go(HOME_URL) }
+        val shortcuts = listOf(
+            "Audible" to "com.audible.application",
+            "Libby" to "com.overdrive.mobile.android.libby",
+            "Relisten" to "net.relisten.android",
+            "Shakedown" to SHAKEDOWN_PACKAGE,
+            "TikTok" to "com.zhiliaoapp.musically",
+        )
+        for ((label, packageName) in shortcuts) {
+            val launch = packageManager.getLaunchIntentForPackage(packageName) ?: continue
+            add("", label, false) {
+                try {
+                    startActivity(launch)
+                } catch (e: android.content.ActivityNotFoundException) {
+                    android.widget.Toast.makeText(this, "$label is unavailable", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
         appsDir.listFiles()?.filter { File(it, "index.html").isFile }?.sortedWith(appOrder)?.forEach { dir ->
             val m = File(dir, "manifest.json").takeIf { it.isFile }?.let { runCatching { JSONObject(it.readText()) }.getOrNull() } ?: JSONObject()
             if (m.optString("kind") == "setting") return@forEach   // these live inside "Settings"
@@ -418,10 +436,10 @@ class MainActivity : Activity(), SensorEventListener {
         row.removeAllViews(); dockActions.clear()
         fun add(pixel: String, name: String, go: () -> Unit) { dockActions.add(go); row.addView(dockItem(pixel, name, go)) }
         val svc = KeyBus.service
-        add("octagon-times", "Spegni") { svc?.powerAction("shutdown") ?: r1Vibrate(80) }
-        add("refresh", "Riavvia") { svc?.powerAction("reboot") ?: r1Vibrate(80) }
+        add("octagon-times", "Power off") { svc?.powerAction("shutdown") ?: r1Vibrate(80) }
+        add("refresh", "Restart") { svc?.powerAction("reboot") ?: r1Vibrate(80) }
         add("moon", "Sleep") { sleepNow() }
-        add("times", "Annulla") { }
+        add("times", "Cancel") { }
         dockSel = dockActions.size - 1          // "Annulla" selected: nothing happens by mistake
         openPanel(row)
     }

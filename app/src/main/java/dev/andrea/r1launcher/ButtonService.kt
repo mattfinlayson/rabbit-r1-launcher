@@ -47,8 +47,10 @@ class ButtonService : AccessibilityService() {
                 else -> false
             }
         }
-        if (event.keyCode == KeyEvent.KEYCODE_F12) { outside.handle(event); return true }
-        return false
+        if (event.keyCode != KeyEvent.KEYCODE_F12) return false
+        if (rootInActiveWindow?.packageName?.toString() == MainActivity.SHAKEDOWN_PACKAGE) return false
+        outside.handle(event)
+        return true
     }
 
     fun sleepNow() = performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
