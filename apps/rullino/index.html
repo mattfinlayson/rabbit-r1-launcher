@@ -66,7 +66,7 @@
   <img id="qr">
   <div id="url"></div>
   <p>Scan the QR code with your iPhone or enter the address on a Mac connected to the same Wi-Fi.
-  The link stays active while the screen sleeps. Tap Turn off to stop sharing.</p>
+  The link stays active while the screen sleeps and turns off after 10 minutes of inactivity. Tap Turn off to stop sharing.</p>
   <div id="bar2"><button id="netoff" class="r1-btn danger">Turn off</button><button id="netclose" class="r1-btn primary">ok</button></div>
 </div>
 <div id="sheet"><h2>Share</h2><div id="opts"></div></div>
@@ -83,7 +83,7 @@
     if (diff === 1) return 'yesterday';
     return d.toLocaleDateString('en-US', { weekday: 'long', day: 'numeric', month: 'long' });
   };
-  const src = n => `/photos/${FOLDER}/${n}`;
+  const src = n => `/photos/${FOLDER}/${n}`, small = n => `/thumbs/${FOLDER}/${n}`;   // the grid uses ~480 px copies
   const isFull = () => $('full').style.display === 'block';
   // back closes what is open here (menu, Wi-Fi page, full view) instead of going home
   const syncBack = () => r1.captureBack($('sheet').style.display === 'flex' || $('net').style.display === 'flex' || isFull());
@@ -103,7 +103,7 @@
         grid = document.createElement('div'); grid.className = 'grid'; list.appendChild(grid);
       }
       const img = document.createElement('img');
-      img.src = src(n); img.loading = 'lazy'; img.dataset.i = i;
+      img.loading = 'lazy'; img.decoding = 'async'; img.src = small(n); img.dataset.i = i;
       img.onclick = () => { sel = i; mark(); openFull(); };
       grid.appendChild(img);
     });

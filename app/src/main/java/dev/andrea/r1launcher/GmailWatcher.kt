@@ -97,7 +97,8 @@ object GmailWatcher {
     }
     private fun hidden(ctx: Context) = hiddenPrefs(ctx).getStringSet("keys", emptySet())!!
 
-    fun start(ctx: Context) {
+    /** Call it away from the UI thread: the first time it opens the encrypted store. */
+    @Synchronized fun start(ctx: Context) {
         appCtx = ctx.applicationContext
         if (thread != null || !configured(ctx)) return
         val app = ctx.applicationContext
@@ -206,8 +207,13 @@ object GmailWatcher {
         }
         Log.i(TAG, "checked: ${mine.size} mail card(s) on the R1")    // counts only, never contents
         if (mine.isEmpty()) return
-        val unread = inbox.search(javax.mail.search.FlagTerm(javax.mail.Flags(javax.mail.Flags.Flag.SEEN), false))
-        val keep = unread.map { "gmail:" + inbox.getUID(it) }.toSet()
+        // only the mails that have a card: their flags in one request (before: every unread mail, then one UID each)
+        val t0 = System.currentTimeMillis()
+        val uids = mine.mapNotNull { it.removePrefix("gmail:").toLongOrNull() }.toLongArray()
+        val msgs = inbox.getMessagesByUID(uids).filterNotNull().toTypedArray()
+        inbox.fetch(msgs, javax.mail.FetchProfile().apply { add(javax.mail.FetchProfile.Item.FLAGS) })
+        val keep = msgs.filter { !it.isSet(javax.mail.Flags.Flag.SEEN) }.map { "gmail:" + inbox.getUID(it) }.toSet()
+        Log.i(TAG, "read state of ${msgs.size} card(s) in ${System.currentTimeMillis() - t0} ms")
         val gone = mine.filter { it !in keep }
         if (gone.isEmpty()) return
         synchronized(NotifBus.items) { NotifBus.items.removeAll { it.optString("key") in gone } }

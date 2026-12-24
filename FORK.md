@@ -1,14 +1,16 @@
 # Rabbit R1 Launcher fork
 
-The `matt/r1` branch is based on [upstream revision ad7fbd2](https://github.com/andreaperaltro/rabbit-r1-launcher/commit/ad7fbd299c60242de13299a165362efb4be1a720), which matches the original mini-app hashes on the customized R1. The branch carries over the English web assets, native app shortcuts, and the Shakedown side-button handoff from the installed launcher.
+The fork's `main` branch carries the English web assets, Android app shortcuts, and Shakedown side-button support. The original localization was recovered from the customized R1 build based on [upstream revision ad7fbd2](https://github.com/andreaperaltro/rabbit-r1-launcher/commit/ad7fbd299c60242de13299a165362efb4be1a720).
 
 ## Update from upstream
 
 ```sh
+git switch main
+git pull --ff-only origin main
 git fetch upstream
-git switch -c update/launcher matt/r1
+git switch -c update/launcher
 git merge upstream/main
-./gradlew assembleDebug
+./gradlew assembleDebug assembleRelease
 ```
 
 Review changes to the English assets, dock, and button service when merging. Check the Shakedown menu entry and Home navigation before replacing the installed launcher.

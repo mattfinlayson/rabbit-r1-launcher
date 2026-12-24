@@ -63,6 +63,10 @@
       else if (window.speechSynthesis) speechSynthesis.speak(Object.assign(new SpeechSynthesisUtterance(text), { lang }));
     },
     motion(on = true) { N && N.motion(!!on); },
+    // Camera: r1.gestures(true), then r1.on('turn', e => e.deg) (0|90|180|270, clockwise) and r1.on('shake', ...)
+    gestures(on = true) { N && N.gestures && N.gestures(!!on); },
+    // Livella: r1.gravity(true), then r1.on('gravity', e => e.x, e.y, e.z): which way is up, in m/s²
+    gravity(on = true) { N && N.gravity && N.gravity(!!on); },
     apps() { return N ? JSON.parse(N.listApps()) : []; },
     info() { return N ? JSON.parse(N.info()) : {}; },
     buttonServiceActive() { return N ? N.buttonServiceActive() : false; },
@@ -101,6 +105,18 @@
       return new Promise(res => { const id = 's' + (++saveSeq); saving[id] = res; N.savePhotoAsync(folder, name, base64, description || '', id); });
     },
     sharePhoto(folder, name) { N && N.sharePhoto(folder, name); },
+    // Camera drawn by the launcher under the page (Settings → Camera → Engine). r1.on('cam', e => e.state: 'live' | 'error')
+    camEngine() { return N && N.camEngine ? N.camEngine() : 'web'; },
+    setCamEngine(v) { N && N.setCamEngine && N.setCamEngine(v); },
+    camShader(fs) { N.camShader(fs); },
+    camOpen(facing) { N.camOpen(facing); },
+    camClose() { N.camClose(); },
+    camHide() { N.camHide(); },
+    camLook(values) { N.camLook(JSON.stringify(values)); },
+    // a photo drawn and saved by the launcher: resolves with the saved path ('' = failed)
+    camShoot(values, opts) {
+      return new Promise(res => { const id = 's' + (++saveSeq); saving[id] = res; N.camShoot(JSON.stringify(values), JSON.stringify(opts), id); });
+    },
     // Storage
     freeSpace() { return N && N.freeSpace ? JSON.parse(N.freeSpace()) : null; },
     storageInfo() { return N && N.storageInfo ? JSON.parse(N.storageInfo()) : null; },
@@ -113,6 +129,7 @@
     wifiUpdateStart() { return N && N.wifiUpdateStart ? N.wifiUpdateStart() : 'unavailable'; },
     wifiUpdateStop() { N && N.wifiUpdateStop && N.wifiUpdateStop(); },
     captureBack(on) { N && N.captureBack && N.captureBack(!!on); },
+    holdPage(on) { N && N.holdPage && N.holdPage(!!on); },
     captureButton(on) { N && N.captureButton && N.captureButton(!!on); },
     shareTargets() { return N && N.shareTargets ? JSON.parse(N.shareTargets()) : []; },
     sharePhotoTo(folder, name, pkg, cls) { N && N.sharePhotoTo(folder, name, pkg, cls); },

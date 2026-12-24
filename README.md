@@ -55,18 +55,20 @@ Screenshots use the built-in demo data, not real notifications.
   drops from the top (swipe it up to send it away). Swipe a card left to delete it (short swipe: X button,
   long swipe: gone). Gmail cards disappear when the mail is read, archived or deleted elsewhere (only the
   read state is checked; nothing changes in Gmail); ChatGPT cards expire after 2 hours.
-- **Camera**: 21 film looks rendered in a WebGL shader (warm 400, slide, B&W, expired, instant with
+- **Camera**: 21 film looks rendered in an OpenGL shader (warm 400, slide, B&W, expired, instant with
   frame, night cinema, pixel, handheld console, CRT, VHS, thermal, green phosphor, 4-colour…:
   full list in [Camera looks](#camera-looks)),
   two controls per look, live while you drag (horizontal and vertical: grain, contrast, warmth, pixel size, threshold…),
-  a random light leak for every shot on the expired-film looks, optional orange date stamp, instant shutter on the side button, quick consecutive shots
-  (JPEG encoding runs in a worker). Photos carry the GPS position in their EXIF (see [Location](#location)).
+  a random light leak for every shot on the expired-film looks, optional orange date stamp, instant shutter on the side button, quick consecutive shots.
+  Two engines (Settings → Camera → Motore): **native** (default) and the camera in the browser (see [Camera engines](#camera-engines))
+  (JPEG encoding runs in a worker). Held sideways, the photo is saved upright; a firm shake picks a look at random.
+  Photos carry the GPS position in their EXIF (see [Location](#location)).
 - **Rullino** (camera roll): grid by day, full view, share, delete. Photos are kept once, in
   `Pictures/Rullino`, so Android's gallery sees them too. **Condividi** opens the launcher's own menu
   (wheel + side button or touch, back to close): Wi-Fi / iPhone, the apps that accept a photo with their
   icon, and Android's share sheet as a fallback.
 - **Wi-Fi share to iPhone/Mac**: a QR code opens a web gallery served by the R1 on the local network
-  (random token in the URL, LAN only, keeps running with the screen off, stops after 30 min idle).
+  (random token in the URL, LAN only, keeps running with the screen off, stops after 10 min idle).
   The QR shows in under half a second; the grid pictures are made in the background while you scan it, and
   photos download four at a time (30 photos, 13.5 MB, in about a second on 5 GHz Wi-Fi, measured from a Mac).
   Fullscreen viewer with swipe, download, multi-select, ZIP, and **save straight to Photos** through
@@ -86,11 +88,19 @@ Screenshots use the built-in demo data, not real notifications.
   | Not oriented yet | Oriented (gyroscope) | Coordinates (sample position) |
   |---|---|---|
   | ![](docs/screens/bussola-walk.png) | ![](docs/screens/bussola.png) | ![](docs/screens/bussola-coords.png) |
+- **Livella** (spirit level): a pixel-art bubble with the two angles when the R1 lies flat, the horizon line and its
+  angle when it stands on an edge; green and a short vibration under half a degree. **azzera** takes the position
+  of now as level until the app is closed; **calibra** removes the sensor's own error with two readings of the
+  same place, the second turned by half a turn: on the table, or standing and then upside down (the place need not be level).
+
+  | Flat: bubble and the two angles | On an edge: horizon and angle |
+  |---|---|
+  | ![](docs/screens/livella.png) | ![](docs/screens/livella-edge.png) |
 - **Native bottom menu** (swipe up from the bottom edge) and a **custom power menu**
   (power off / restart / sleep).
 - **Back gesture**: swipe from the left edge.
 - **Settings**, in groups with the path on top (back goes up one level): Schermo e suoni (brightness,
-  volume), Rete (Wi-Fi, Aggiorna via Wi-Fi), Posizione e meteo, Account e servizi (Gmail, Gemini),
+  volume), Rete (Wi-Fi, Aggiorna via Wi-Fi), Posizione e meteo, Camera (engine), Account e servizi (Gmail, Gemini),
   **Memoria** (free space, what takes it, empty the cache, delete photos older than 1–12 months after a
   confirm with Annulla preselected), Sistema (info, controls test, dev).
 - **Screen and battery**: screen off after 3 min idle on battery; always on while plugged in, at 100% until
@@ -111,10 +121,36 @@ All 21 looks, in the order of the wheel. Controls:
 | Bottom left / bottom right | opens the Rullino / flips the camera |
 | DATA (top right) | orange date stamp on the photo, on or off |
 
-The viewfinder runs on small copies of the camera frames, made in a worker, so the GPU queue stays short: a
-new look is on screen in 40-50 ms (it was about 144), measured on the R1 from a touch to the displayed frame.
 Photos always use the full frame (1440×1920). Looks with a light leak get a
 different random one (position, colour, size) for every photo.
+
+### Camera engines
+
+The Camera page keeps all the controls and text in both; only who opens the camera and draws the picture changes.
+
+- **Native** (default): Camera2 → SurfaceTexture → OpenGL in the launcher (`NativeCam.kt`), on a view under the
+  page, which turns transparent. The page sends its own fragment shader once and the look's values at every
+  change, so the 21 looks are the same code in both engines. The camera starts opening as soon as the Camera
+  page starts loading, closes with the screen off and reopens by itself with the screen on. Photos are drawn
+  at 1440×1920 with the same shader and saved by the launcher, without passing the image through JavaScript.
+  If anything goes wrong, the page goes back to the browser engine by itself.
+- **Browser**: `getUserMedia` and WebGL in the page. The viewfinder runs on small copies of the camera frames,
+  made in a worker (I420 shrunk in WebAssembly), so the GPU queue stays short.
+
+Both ask the camera for the same thing (5–30 fps, stabilization on), so framing and exposure match.
+Measured on one R1, 5 times each, same scene and light:
+
+| | Browser | Native |
+|---|---|---|
+| Home → live picture | 1.46 s | 0.83 s |
+| Screen on → live picture, Camera open | 1.30 s | 0.85 s |
+| CPU (% of one core, launcher + camera + display processes) | 759 | 427 |
+| Viewfinder | 29.6 fps | 29.6 fps |
+| New look drawn after the change | 40–50 ms to the screen | ~5 ms to the GPU |
+| Photo captured / saved | ~0.16 s / ~0.65 s | ~0.13 s / ~0.5 s (in the background) |
+
+Not checked yet on the native engine: the front camera's mirroring by eye, and the side button pressed with
+the screen off.
 
 | # | Look | English | Type | ↔ swipe | ↕ swipe | Random light leak |
 |---|---|---|---|---|---|---|
@@ -209,7 +245,7 @@ Requirements: JDK 17 (`brew install openjdk@17`, or set `JAVA_HOME`) and the And
 ```bash
 git clone https://github.com/andreaperaltro/rabbit-r1-launcher.git
 cd rabbit-r1-launcher
-bash build-install.sh         # builds the debug APK, installs it, makes it the home app
+bash build-install.sh         # builds the release APK (signed with your debug key), installs it, makes it the home app
 ```
 
 Grant the permissions it asks for (camera, microphone), then allow notification access:
@@ -226,7 +262,7 @@ bash kiosk.sh on     # hides status bar icons and the gesture handle, disables t
 bash kiosk.sh off    # restores everything
 ```
 
-The status bar flags reset at every reboot: run `kiosk.sh on` again.
+The status bar flags reset at every reboot: run `kiosk.sh on` again (until then the launcher hides the bar itself).
 
 ### 5. Side button remap (optional, needs rooted debugging)
 
@@ -298,9 +334,9 @@ native sizes (multiples of 8 px for Press Start 2P) so it stays crisp.
 
 | Area | API |
 |---|---|
-| Events | `r1.on(type, fn)` / `r1.off(type, fn)`; types: `wheel` `{dir}`, `button` `{type: down \| up \| press \| longpress \| cancel}`, `motion`, `back`, `notification`, `notification-removed`, `gmail-status` |
+| Events | `r1.on(type, fn)` / `r1.off(type, fn)`; types: `wheel` `{dir}`, `button` `{type: down \| up \| press \| longpress \| cancel}`, `motion`, `turn` `{deg}`, `shake`, `gravity` `{x, y, z}`, `back`, `notification`, `notification-removed`, `gmail-status` |
 | Navigation | `r1.home()`, `r1.open(appId)`, `r1.apps()`, `r1.openDev()` |
-| Device | `r1.info()`, `r1.battery()`, `r1.online()`, `r1.vibrate(ms)`, `r1.motion(on)` |
+| Device | `r1.info()`, `r1.battery()`, `r1.online()`, `r1.vibrate(ms)`, `r1.motion(on)`, `r1.gestures(on)` (`turn` and `shake`), `r1.gravity(on)` (which way is down); all off again when the page changes or the screen turns off |
 | Volume | `r1.volume(stream)`, `r1.setVolume(stream, level)` |
 | Speech | `r1.speak(text, lang)` |
 | Notifications | `r1.notifications()`, `r1.notificationAccess()`, `r1.dismissNotification(key)`, `r1.dismissAllNotifications()`, `r1.appName(pkg)`, `r1.appColor(pkg)` |
@@ -324,6 +360,7 @@ adb shell am start -n dev.andrea.r1launcher/.MainActivity -a dev.andrea.r1launch
 
 ```
 app/src/main/java/…/MainActivity.kt   WebView, bridge, menu, power menu, back gesture
+app/src/main/java/…/NativeCam.kt       native Camera engine (Camera2 → OpenGL, photos)
 app/src/main/java/…/SideButton.kt      press / double / hold logic
 app/src/main/java/…/ButtonService.kt   accessibility service (side button everywhere, power actions)
 app/src/main/java/…/NotifService.kt    notification listener (+ demo mode)
@@ -337,7 +374,10 @@ apps/                                  mini-apps (camera, rullino, notifiche, im
 ## Known limitations
 
 - **Play Integrity** fails with an unlocked bootloader: some apps (banking, the Claude app login…) won't work.
-- **Kiosk flags reset after a reboot**: run `kiosk.sh on` again.
+- **Kiosk flags reset after a reboot**: run `kiosk.sh on` again. Until then the launcher hides the status
+  bar itself (`kiosk.sh` writes the boot it ran in; the launcher compares it with Android's boot count). Hidden,
+  it slides in for a moment on a swipe from the bottom edge, and Android shows it for a few seconds when a page
+  starts using the location (privacy indicator).
 - **Power off / restart** open Android's own power dialog and tap it through the accessibility
   service (normal apps can't shut the device down). If the labels differ on your build, the dialog stays open.
 - Android's privacy indicator (green dot while the camera is on) can't be hidden.

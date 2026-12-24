@@ -42,6 +42,9 @@ class MainActivity : Activity(), SensorEventListener {
         const val ORIGIN = "https://appassets.androidplatform.net"
         const val HOME_URL = "$ORIGIN/assets/home/index.html"
         const val DEV_URL = "http://localhost:8080/"
+        const val HOLD_MS = 3000L
+        /** push-app.sh: a mini-app copied over adb to <external files>/push/<name> (only adb can write there) */
+        const val PUSH_APP = "dev.andrea.r1launcher.PUSH_APP"
         const val CAMERA_URL = "$ORIGIN/apps/camera/index.html"
         internal const val SHAKEDOWN_PACKAGE = "com.shakedown.r1"
         /** apps that use a single press themselves; elsewhere a press opens the Camera */
@@ -73,7 +76,20 @@ class MainActivity : Activity(), SensorEventListener {
     }
     private lateinit var appsDir: File
     private lateinit var photosDir: File
+    /** Android's voice, started the first time it is needed (Gemini, speak). */
     private var tts: TextToSpeech? = null
+    @Volatile private var ttsReady = false
+    private var ttsQueue: (() -> Unit)? = null
+    private fun voice(then: (() -> Unit)? = null) {          // UI thread
+        if (ttsReady) { then?.invoke(); return }
+        if (then != null) ttsQueue = then
+        if (tts == null) tts = TextToSpeech(this) { status -> main.post {
+            if (status == TextToSpeech.SUCCESS) { tts?.language = Locale.ITALIAN; ttsReady = true; ttsQueue?.invoke() }
+            else { tts?.shutdown(); tts = null }
+            ttsQueue = null
+        } }
+    }
+    private lateinit var motion: Motion
     private var sensorManager: SensorManager? = null
     private var motionOn = false
     private var headingOn = false
@@ -87,10 +103,14 @@ class MainActivity : Activity(), SensorEventListener {
             instant = { dock.visibility == View.VISIBLE || pageWantsButton || web.url?.contains("/apps/camera/") == true })
     }
     private lateinit var root: android.widget.FrameLayout
+    private lateinit var cam: NativeCam
+    private val bridge by lazy { Bridge() }
+    private fun camNative() = getSharedPreferences("settings", MODE_PRIVATE).getString("cam_engine", "native") == "native"
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        KeyBus.activityAlive = true
         // The screen turns off by itself after the system timeout (Settings → screen_off_timeout).
 
         appsDir = File(filesDir, "apps").apply { mkdirs() }
@@ -101,6 +121,8 @@ class MainActivity : Activity(), SensorEventListener {
         PhotoShare.restore(this, photosDir)
         WifiDebug.check(this)
         installBundledApps()
+        Thread { appList() }.start()
+        motion = Motion(this) { type, d -> emit(type, d) }
 
         WebView.setWebContentsDebuggingEnabled(true)
         web = WebView(this)
@@ -113,11 +135,16 @@ class MainActivity : Activity(), SensorEventListener {
         root.addView(dock)
         setContentView(root)
         goImmersive()
+        cam = NativeCam(this, root, web, { t, d -> emit(t, d) }, { on -> hold(on) }) { folder, name, jpeg, desc ->
+            bridge.writePhoto(folder, name, jpeg, desc).also { path ->
+                if (path.isNotEmpty()) runCatching { Thumbs.of(applicationContext, File(photosDir, path)) } }
+        }
 
         val loader = WebViewAssetLoader.Builder()
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
             .addPathHandler("/apps/", AppsPathHandler(appsDir))
             .addPathHandler("/photos/", AppsPathHandler(photosDir))
+            .addPathHandler("/thumbs/", Thumbs.Handler(applicationContext, photosDir))
             .build()
 
         web.settings.apply {
@@ -131,13 +158,13 @@ class MainActivity : Activity(), SensorEventListener {
         web.setBackgroundColor(0xFF000000.toInt())
         web.isVerticalScrollBarEnabled = false
         web.isHorizontalScrollBarEnabled = false
-        web.addJavascriptInterface(Bridge(), "R1Native")
+        web.addJavascriptInterface(bridge, "R1Native")
         GmailWatcher.onStatus = { main.post { emit("gmail-status", GmailWatcher.status(this)) } }
         // with no lock screen the activity stays resumed when the screen turns off: tell the page directly
         registerReceiver(screenReceiver, android.content.IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF); addAction(Intent.ACTION_SCREEN_ON) })
         registerReceiver(powerReceiver, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        GmailWatcher.start(this)
+        Thread { GmailWatcher.start(applicationContext) }.start()
         Locator.onUpdate = { j -> main.post { emit("location", j) } }
         main.postDelayed(pruneTick, 5 * 60_000L)
         web.webViewClient = object : WebViewClient() {
@@ -145,11 +172,25 @@ class MainActivity : Activity(), SensorEventListener {
                 loader.shouldInterceptRequest(request.url)
             override fun onPageCommitVisible(view: WebView, url: String) { revealBack() }
             // a new page: the GPS and the compass are on only while the page that asked for them is open
-            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) { Locator.stop(); stopHeading(); pageWantsButton = false; pageWantsBack = false }
+            // only our pages (and the dev server) in the launcher's own window
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val u = request.url.toString()
+                if (!request.isForMainFrame || ours(u) || u.startsWith(DEV_URL)) return false
+                Log.w(TAG, "blocked a page that is not ours"); return true
+            }
+            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) { 
+                endHold()
+                if (url.contains("/apps/camera/") && camNative()) cam.prepare() else cam.hide()   // camera opening with the page
+                Locator.stop(); stopHeading(); motion.reset(); if (motionOn) { motionOn = false; stopMotion() }
+                pageWantsButton = false; pageWantsBack = false
+                if (url.contains("/apps/gemini/")) voice()        // ready by the time there is an answer to read
+            }
         }
         web.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest) {
-                main.post { request.grant(request.resources) }
+                // camera and microphone only for our pages and the dev server
+                val o = request.origin.toString().trimEnd('/') + "/"
+                main.post { if (ours(o) || o == DEV_URL) request.grant(request.resources) else request.deny() }
             }
             override fun onConsoleMessage(m: ConsoleMessage): Boolean {
                 Log.d(TAG, "js: ${m.message()} (${m.sourceId()}:${m.lineNumber()})")
@@ -158,12 +199,10 @@ class MainActivity : Activity(), SensorEventListener {
         }
 
         requestRuntimePermissions()
-        tts = TextToSpeech(this) { status ->
-            if (status == TextToSpeech.SUCCESS) tts?.language = Locale.ITALIAN
-        }
         sensorManager = getSystemService(SENSOR_SERVICE) as SensorManager
 
-        web.loadUrl(intent?.dataString?.takeIf { it.startsWith(ORIGIN) || it.startsWith(DEV_URL) } ?: HOME_URL)
+        web.loadUrl(intent?.dataString?.takeIf { ours(it) } ?: HOME_URL)   // the dev mode only from Settings
+        if (intent?.action == PUSH_APP) installPushed(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -179,7 +218,8 @@ class MainActivity : Activity(), SensorEventListener {
                 if (!NotifBus.demo) synchronized(NotifBus.demoNew) { NotifBus.demoNew.clear() }
                 web.reload()
             }
-            data != null && (data.startsWith(ORIGIN) || data.startsWith(DEV_URL)) -> go(data)
+            intent.action == PUSH_APP -> installPushed(intent)
+            ours(data) -> go(data!!)
             intent.hasCategory(Intent.CATEGORY_HOME) -> go(HOME_URL)
         }
     }
@@ -190,20 +230,26 @@ class MainActivity : Activity(), SensorEventListener {
         goImmersive()
         enterKiosk()
         KeyBus.launcherInForeground = true
+        getSharedPreferences("state", MODE_PRIVATE).edit().putBoolean("front", true).apply()
         KeyBus.listener = { ev -> main.post { onSideButton(ev) }; true }
         NotifBus.listener = { type, item -> main.post { onNotification(type, item) } }
         if (motionOn) startMotion()
+        motion.resume()
         if (headingOn) startHeading()
         ensureButtonService()
+        cam.screen(true)
         emit("resume", JSONObject())          // screen on / back to the launcher: the Camera reopens its stream
     }
 
     override fun onPause() {
         emit("pause", JSONObject())           // screen off: the Camera releases the camera
+        cam.screen(false)
         KeyBus.launcherInForeground = false
+        getSharedPreferences("state", MODE_PRIVATE).edit().putBoolean("front", false).apply()
         KeyBus.listener = null
         NotifBus.listener = null
         sensorManager?.unregisterListener(this)
+        motion.pause()
         Locator.stop()                        // never in the background: the page restarts it on "resume"
         super.onPause()
     }
@@ -238,10 +284,15 @@ class MainActivity : Activity(), SensorEventListener {
         }
     }
 
+    private val mailSoon = Runnable { GmailWatcher.checkSoon() }
     private val screenReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(c: android.content.Context, i: Intent) {
             emit(if (i.action == Intent.ACTION_SCREEN_OFF) "pause" else "resume", JSONObject())
-            if (i.action == Intent.ACTION_SCREEN_ON) { GmailWatcher.checkSoon(); pruneNotifs() }   // drop mails read elsewhere, expired cards
+            if (i.action == Intent.ACTION_SCREEN_OFF) motion.pause() else motion.resume()
+            cam.screen(i.action == Intent.ACTION_SCREEN_ON)
+            // the mail can wait a moment: waking up is for the screen and, in the Camera, the camera
+            main.removeCallbacks(mailSoon)
+            if (i.action == Intent.ACTION_SCREEN_ON) { main.postDelayed(mailSoon, 4000); pruneNotifs() }   // drop mails read elsewhere, expired cards
         }
     }
 
@@ -282,10 +333,13 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     override fun onDestroy() {
+        KeyBus.activityAlive = false
+        main.removeCallbacks(mailSoon); endHold()
         main.removeCallbacks(pruneTick)
         runCatching { unregisterReceiver(screenReceiver) }
         runCatching { unregisterReceiver(powerReceiver) }
         tts?.shutdown()
+        cam.hide()
         web.destroy()
         super.onDestroy()
     }
@@ -308,7 +362,7 @@ class MainActivity : Activity(), SensorEventListener {
         scrim.setBackgroundColor(0xFF000000.toInt())
         scrim.visibility = View.GONE
         scrim.layoutParams = android.widget.FrameLayout.LayoutParams(-1, -1)
-        val panel = android.widget.ScrollView(this).apply {
+        val panel = MenuScroll(this) { hideDock() }.apply {
             tag = "panel"
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
@@ -321,23 +375,36 @@ class MainActivity : Activity(), SensorEventListener {
             setOnClickListener { hideDock() }   // tap on the empty area closes it
         }, android.widget.FrameLayout.LayoutParams(-1, -1))
         panel.isFillViewport = true
-        // swipe down closes it
-        var downY = 0f
-        panel.setOnTouchListener { _, e ->
-            when (e.actionMasked) {
-                android.view.MotionEvent.ACTION_DOWN -> downY = e.rawY
-                android.view.MotionEvent.ACTION_MOVE -> if (panel.scrollY == 0 && e.rawY - downY > 80) { hideDock(); return@setOnTouchListener true }
-            }
-            false
-        }
         scrim.addView(panel)
         return scrim
     }
 
-    /** Apps sorted by the "order" of their manifest (default 50), then by folder name. */
-    private val appOrder = compareBy<File>({ dir ->
-        File(dir, "manifest.json").takeIf { it.isFile }?.let { runCatching { JSONObject(it.readText()).optInt("order", 50) }.getOrNull() } ?: 50
-    }, { it.name })
+    /** The mini-apps with their manifests, sorted by "order" (default 50), then by folder name. Read once
+     *  (~0.1 s) and kept: they only change when one is sent from the Mac (forgetApps). */
+    private class App(val id: String, val m: JSONObject)
+    @Volatile private var apps: List<App>? = null
+    private fun forgetApps() { apps = null }
+    private fun appList(): List<App> = apps ?: synchronized(this) { apps ?: (appsDir.listFiles() ?: emptyArray())
+        .filter { File(it, "index.html").isFile }
+        .map { d -> App(d.name, File(d, "manifest.json").takeIf { it.isFile }?.let { runCatching { JSONObject(it.readText()) }.getOrNull() } ?: JSONObject()) }
+        .sortedWith(compareBy<App>({ it.m.optInt("order", 50) }, { it.id })).also { apps = it } }
+
+    private fun installPushed(i: Intent) {
+        val name = (i.getStringExtra("name") ?: "").replace(Regex("[^A-Za-z0-9_-]"), "")
+        val src = File(getExternalFilesDir("push"), name)
+        if (name.isEmpty() || !File(src, "index.html").isFile) { Log.w(TAG, "push: nothing to install"); return }
+        Thread {
+            runCatching {
+                val tmp = File(cacheDir, "push-$name").apply { deleteRecursively() }
+                check(src.copyRecursively(tmp, true))
+                val dest = File(appsDir, name)
+                dest.deleteRecursively(); check(tmp.renameTo(dest))
+                src.deleteRecursively(); forgetApps()
+                Log.i(TAG, "push: $name installed")
+                main.post { go("$ORIGIN/apps/$name/index.html") }
+            }.onFailure { Log.w(TAG, "push: $name failed", it) }
+        }.start()
+    }
 
     /** Menu item: 420 wide, 2px white border, radius 10, padding 10/20, gap 20, 48px pixel icon + VT323 40px. */
     private fun dockItem(pixel: String, name: String, onTap: () -> Unit): View {
@@ -381,15 +448,35 @@ class MainActivity : Activity(), SensorEventListener {
             item.findViewWithTag<android.widget.TextView>("letter")?.setTextColor(fg)
             item.findViewWithTag<android.widget.TextView>("label")?.setTextColor(fg)
         }
-        row.getChildAt(dockSel)?.let { v -> (dock.findViewWithTag<android.widget.ScrollView>("panel")).post {
-            (dock.findViewWithTag<android.widget.ScrollView>("panel")).smoothScrollTo(0, (v.top - 30).coerceAtLeast(0)) } }
+    }
+
+    /** Scrolls only as far as needed: the selected item and a piece of the next one stay on screen. */
+    private fun followDock(smooth: Boolean) {
+        val panel = dock.findViewWithTag<android.widget.ScrollView>("panel")
+        val v = dock.findViewWithTag<android.widget.LinearLayout>("row").getChildAt(dockSel) ?: return
+        val peek = v.height / 2 + 10
+        val y = panel.scrollY.coerceAtLeast(v.bottom + peek - panel.height).coerceAtMost(v.top - peek).coerceAtLeast(0)
+        if (smooth) panel.smoothScrollTo(0, y) else panel.scrollTo(0, y)
+    }
+
+    /** A menu a little too long for the screen gets tighter items (48 px icons stay); longer than that, it scrolls. */
+    private fun fitDock(row: android.widget.LinearLayout) {
+        val n = row.childCount; val h = root.height
+        val tight = h > 0 && n * (48 + 24) + (n - 1) * 10 + 60 > h
+        val fit = if (tight) ((h - 2 * 16 - (n - 1) * 6) / n - 48).coerceIn(12, 24) / 2 else 12
+        val edge = if (tight) 16 else 30
+        row.setPadding(30, edge, 30, edge)
+        for (i in 0 until n) row.getChildAt(i).apply {
+            setPadding(22, fit, 22, fit)
+            (layoutParams as android.widget.LinearLayout.LayoutParams).bottomMargin = if (i == n - 1) 0 else if (tight) 6 else 10
+        }
     }
 
     private fun moveDock(dir: String) {
         val n = dockActions.size
         if (n == 0) return
         val next = (dockSel + if (dir == "down") 1 else -1).coerceIn(0, n - 1)
-        if (next != dockSel) { dockSel = next; r1Vibrate(8); paintDock() }
+        if (next != dockSel) { dockSel = next; r1Vibrate(8); paintDock(); followDock(true) }
     }
 
     private fun showDock() {
@@ -420,11 +507,11 @@ class MainActivity : Activity(), SensorEventListener {
                 }
             }
         }
-        appsDir.listFiles()?.filter { File(it, "index.html").isFile }?.sortedWith(appOrder)?.forEach { dir ->
-            val m = File(dir, "manifest.json").takeIf { it.isFile }?.let { runCatching { JSONObject(it.readText()) }.getOrNull() } ?: JSONObject()
+        appList().forEach { a ->
+            val m = a.m
             if (m.optString("kind") == "setting") return@forEach   // these live inside "Settings"
-            add(m.optString("pixel", ""), m.optString("name", dir.name), url.contains("/apps/${dir.name}/")) {
-                go("$ORIGIN/apps/${dir.name}/index.html")
+            add(m.optString("pixel", ""), m.optString("name", a.id), url.contains("/apps/${a.id}/")) {
+                go("$ORIGIN/apps/${a.id}/index.html")
             }
         }
         openPanel(row)
@@ -449,9 +536,16 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     private fun reallyOpenPanel(row: android.widget.LinearLayout) {
-        paintDock()
+        fitDock(row); paintDock()
         // soft entrance: the panel rises with a long ease-out, the items follow one after the other
         val panel = dock.findViewWithTag<View>("panel")
+        panel.scrollTo(0, 0)                    // not where the last menu was left
+        panel.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                if (panel.height == 0 || row.isLayoutRequested) return true
+                panel.viewTreeObserver.removeOnPreDrawListener(this); followDock(false); return true
+            }
+        })
         val ease = android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)
         dock.animate().cancel(); panel.animate().cancel()
         dock.alpha = 0f; dock.visibility = View.VISIBLE
@@ -662,9 +756,24 @@ class MainActivity : Activity(), SensorEventListener {
         fun keep(b: android.graphics.Bitmap?) { if (b != null) { prevShots.addLast(b); while (prevShots.size > 6) prevShots.removeFirst() } }
         if (web.url == null) { web.loadUrl(url); return }
         val fromMenu = dockShot
-        if (fromMenu != null) { dockShot = null; keep(fromMenu); web.loadUrl(url); return }
-        snapshot { keep(it); web.loadUrl(url) }
+        if (fromMenu != null) { dockShot = null; keep(fromMenu); leave { web.loadUrl(url) }; return }
+        snapshot { keep(it); leave { web.loadUrl(url) } }
     }
+
+    /** A page that is still finishing something (the Camera encoding a photo) holds the leaving for a moment:
+     *  the action waits (only the last one) until the page lets go, at most HOLD_MS. */
+    private var holding = false
+    private var leaving: (() -> Unit)? = null
+    private val holdTimeout = Runnable { hold(false) }
+    private fun leave(what: () -> Unit) { if (holding) leaving = what else what() }
+    private fun hold(on: Boolean) {
+        main.removeCallbacks(holdTimeout)
+        if (on) { holding = true; main.postDelayed(holdTimeout, HOLD_MS); return }
+        holding = false
+        val l = leaving; leaving = null; l?.invoke()
+    }
+    private fun endHold() { main.removeCallbacks(holdTimeout); holding = false; leaving = null }
+    fun ours(url: String?) = url != null && url.startsWith("$ORIGIN/")
 
     /** Puts the previous page's picture under the WebView. */
     private fun showUnder() {
@@ -704,9 +813,11 @@ class MainActivity : Activity(), SensorEventListener {
                 // the picture of the previous page now fills the screen: load it behind it
                 web.alpha = 0f; web.translationX = 0f
                 waitingReveal = true
-                if (web.canGoBack()) web.goBack() else web.loadUrl(HOME_URL)
-                prevShots.removeLastOrNull()
-                main.postDelayed(revealTimeout, 600)
+                leave {
+                    if (web.canGoBack()) web.goBack() else web.loadUrl(HOME_URL)
+                    prevShots.removeLastOrNull()
+                    main.postDelayed(revealTimeout, 600)
+                }
             }
         })
         anim.start()
@@ -821,20 +932,27 @@ class MainActivity : Activity(), SensorEventListener {
         return super.dispatchTouchEvent(ev)
     }
 
+    /** kiosk.sh on writes the boot it ran in (Settings.Global.BOOT_COUNT) to files/kiosk-boot. */
+    private fun kioskBlockOn(): Boolean = runCatching {
+        File(getExternalFilesDir(null), "kiosk-boot").readText().trim().toInt() ==
+            android.provider.Settings.Global.getInt(contentResolver, android.provider.Settings.Global.BOOT_COUNT)
+    }.getOrDefault(false)
     private fun goImmersive() {
         // if Android shows its bars for a moment (swipe from an edge), they are invisible: no grey scrim, black bars
         window.statusBarColor = 0; window.navigationBarColor = 0
         window.isStatusBarContrastEnforced = false; window.isNavigationBarContrastEnforced = false
-        // The status bar is left "shown" but transparent, empty (kiosk.sh hides its icons) and drawn over our
-        // own black page: if it were hidden, every swipe from the bottom edge (our menu) would make Android
-        // slide it in for a few seconds with a grey band. Only the (invisible, gestural) nav bar is hidden.
+        // While kiosk.sh's block is on (since this boot) the status bar is left "shown" but transparent and empty,
+        // drawn over our own black page: if it were hidden, every swipe from the bottom edge (our menu) would make
+        // Android slide it in for a few seconds with a grey band. That block is lost when the R1 restarts: then the
+        // bar is hidden here, or its clock and icons would show (only the grey band on a swipe from the bottom).
+        // The (invisible, gestural) nav bar is always hidden.
         window.setDecorFitsSystemWindows(false)
         window.attributes = window.attributes.apply {
             layoutInDisplayCutoutMode = android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         }
         window.insetsController?.let {
-            it.show(WindowInsets.Type.statusBars())
-            it.hide(WindowInsets.Type.navigationBars())
+            if (kioskBlockOn()) { it.show(WindowInsets.Type.statusBars()); it.hide(WindowInsets.Type.navigationBars()) }
+            else it.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
             it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             it.setSystemBarsAppearance(0, WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS)
         }
@@ -918,6 +1036,7 @@ class MainActivity : Activity(), SensorEventListener {
 
     // ---- motion sensors ----
 
+    private fun stopMotion() { sensorManager?.let { sm -> listOf(Sensor.TYPE_ACCELEROMETER, Sensor.TYPE_GYROSCOPE).forEach { t -> sm.unregisterListener(this, sm.getDefaultSensor(t) ?: return@forEach) } } }
     private fun startMotion() {
         val sm = sensorManager ?: return
         sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
@@ -935,7 +1054,7 @@ class MainActivity : Activity(), SensorEventListener {
     private var lastHeadingEmit = 0L
     private val rot = FloatArray(9); private val ori = FloatArray(3)
 
-    private var lastMotionEmit = 0L
+    private val lastMotionEmit = LongArray(2)        // one clock per sensor, or one would starve the other
     override fun onSensorChanged(e: SensorEvent) {
         val now = System.currentTimeMillis()
         @Suppress("DEPRECATION")
@@ -949,8 +1068,9 @@ class MainActivity : Activity(), SensorEventListener {
             emit("heading", JSONObject().put("deg", deg.toDouble()).put("accuracy", e.accuracy))
             return
         }
-        if (now - lastMotionEmit < 33) return // ~30 Hz to JS
-        lastMotionEmit = now
+        val which = if (e.sensor.type == Sensor.TYPE_ACCELEROMETER) 0 else 1
+        if (now - lastMotionEmit[which] < 33) return // ~30 Hz to JS
+        lastMotionEmit[which] = now
         val kind = if (e.sensor.type == Sensor.TYPE_ACCELEROMETER) "accel" else "gyro"
         emit("motion", JSONObject().put("kind", kind).put("x", e.values[0]).put("y", e.values[1]).put("z", e.values[2]))
     }
@@ -969,12 +1089,11 @@ class MainActivity : Activity(), SensorEventListener {
     inner class Bridge {
         @JavascriptInterface fun listApps(): String {
             val arr = JSONArray()
-            appsDir.listFiles()?.filter { File(it, "index.html").isFile }?.sortedWith(appOrder)?.forEach { dir ->
-                val manifest = File(dir, "manifest.json").takeIf { it.isFile }
-                    ?.let { runCatching { JSONObject(it.readText()) }.getOrNull() } ?: JSONObject()
+            appList().forEach { a ->
+                val manifest = a.m
                 arr.put(JSONObject()
-                    .put("id", dir.name)
-                    .put("name", manifest.optString("name", dir.name))
+                    .put("id", a.id)
+                    .put("name", manifest.optString("name", a.id))
                     .put("icon", manifest.optString("icon", ""))
                     .put("pixel", manifest.optString("pixel", ""))
                     .put("description", manifest.optString("description", ""))
@@ -997,15 +1116,22 @@ class MainActivity : Activity(), SensorEventListener {
         }
 
         @JavascriptInterface fun speak(text: String, lang: String?) {
-            val t = tts ?: return
-            if (!lang.isNullOrBlank()) t.language = Locale.forLanguageTag(lang)
-            t.speak(text, TextToSpeech.QUEUE_FLUSH, null, "r1")
+            main.post { voice {
+                val t = tts ?: return@voice
+                if (!lang.isNullOrBlank()) t.language = Locale.forLanguageTag(lang)
+                t.speak(text, TextToSpeech.QUEUE_FLUSH, null, "r1")
+            } }
         }
+
+        /** Camera: "turn" { deg } and "shake" events (see Motion); off again by itself on the next page. */
+        @JavascriptInterface fun gestures(on: Boolean) { main.post { motion.setGestures(on) } }
+        /** Livella: "gravity" { x, y, z } events. */
+        @JavascriptInterface fun gravity(on: Boolean) { main.post { motion.setGravity(on) } }
 
         @JavascriptInterface fun motion(on: Boolean) {
             main.post {
                 motionOn = on
-                if (on) startMotion() else sensorManager?.unregisterListener(this@MainActivity)
+                if (on) startMotion() else stopMotion()
             }
         }
 
@@ -1048,18 +1174,34 @@ class MainActivity : Activity(), SensorEventListener {
             saver.execute {
                 val path = savePhotoMeta(folder, name, base64, description)
                 emit("photo-saved", JSONObject().put("id", id).put("path", path))
+                if (path.isNotEmpty()) runCatching { Thumbs.of(applicationContext, File(photosDir, path)) }   // ready for the Rullino
             }
         }
 
         /** Like savePhoto, and writes EXIF metadata (date, camera, film name, and the GPS position when
          *  "Posizione nelle foto" is on and a fix less than 2 minutes old exists: never an old one). */
         @JavascriptInterface fun savePhotoMeta(folder: String, name: String, base64: String, description: String): String {
+            val bytes = runCatching { android.util.Base64.decode(base64, android.util.Base64.DEFAULT) }.getOrNull() ?: return ""
+            return writePhoto(folder, name, bytes, description)
+        }
+        // the native Camera engine: { state: live | error, ... } comes back as the "cam" event
+        @JavascriptInterface fun camEngine(): String = if (camNative()) "native" else "web"
+        @JavascriptInterface fun setCamEngine(v: String) { getSharedPreferences("settings", MODE_PRIVATE).edit().putString("cam_engine", if (v == "web") "web" else "native").apply() }
+        @JavascriptInterface fun camShader(fs: String) = cam.shader(fs)
+        @JavascriptInterface fun camLook(json: String) = cam.look(json)
+        @JavascriptInterface fun camOpen(facing: Int) { cam.open(facing) }
+        @JavascriptInterface fun camClose() { cam.close() }
+        @JavascriptInterface fun camHide() { main.post { cam.hide() } }
+        @JavascriptInterface fun camShoot(vals: String, opts: String, id: String) = cam.shoot(vals, opts, id)
+
+        /** Pictures/<folder>/<name> with EXIF (date, camera, film name; GPS as savePhotoMeta says). "" on error. */
+        fun writePhoto(folder: String, name: String, bytes: ByteArray, description: String): String {
             val safeFolder = folder.replace(Regex("[^A-Za-z0-9_-]"), "")
             val safeName = name.replace(Regex("[^A-Za-z0-9_.-]"), "")
             if (safeFolder.isEmpty() || !safeName.endsWith(".jpg")) return ""
             return try {
                 val file = File(photosDir, safeFolder).apply { mkdirs() }.resolve(safeName)
-                file.writeBytes(android.util.Base64.decode(base64, android.util.Base64.DEFAULT))
+                file.writeBytes(bytes)
                 runCatching {
                     val now = java.text.SimpleDateFormat("yyyy:MM:dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
                     val tz = java.text.SimpleDateFormat("XXX", java.util.Locale.US).format(java.util.Date())
@@ -1126,6 +1268,8 @@ class MainActivity : Activity(), SensorEventListener {
             main.post { runCatching { startActivity(send) } }
         }
         @JavascriptInterface fun captureButton(on: Boolean) { pageWantsButton = on }
+        /** The Camera while it encodes a photo: leaving the page waits for it (at most HOLD_MS). */
+        @JavascriptInterface fun holdPage(on: Boolean) { main.post { hold(on) } }
         @JavascriptInterface fun captureBack(on: Boolean) { pageWantsBack = on }
         @JavascriptInterface fun sharePhoto(folder: String, name: String) {
             val f = File(File(photosDir, folder.replace(Regex("[^A-Za-z0-9_-]"), "")), name.replace(Regex("[^A-Za-z0-9_.-]"), ""))
@@ -1137,7 +1281,7 @@ class MainActivity : Activity(), SensorEventListener {
             main.post { startActivity(Intent.createChooser(send, "Condividi foto")) }
         }
 
-        /** Switches on the Wi-Fi photo page (it stays on until stopPhotoServer or 30 min unused);
+        /** Switches on the Wi-Fi photo page (it stays on until stopPhotoServer or 10 min unused);
          *  returns { url, secureUrl, qr (PNG data URL) } or { error }. The link never changes. */
         @JavascriptInterface fun startPhotoServer(folder: String): String {
             val o = PhotoShare.start(this@MainActivity, File(photosDir, folder.replace(Regex("[^A-Za-z0-9_-]"), "")))
@@ -1158,6 +1302,7 @@ class MainActivity : Activity(), SensorEventListener {
             val safeName = name.replace(Regex("[^A-Za-z0-9_.-]"), "")
             if (safeFolder.isEmpty() || !safeName.endsWith(".jpg")) return false
             val f = File(File(photosDir, safeFolder), safeName)
+            Thumbs.drop(this@MainActivity, safeFolder, safeName)
             val ok = f.delete()        // in Pictures: this removes it from the gallery too
             if (!ok && f.exists()) runCatching {
                 contentResolver.delete(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
@@ -1229,7 +1374,7 @@ class MainActivity : Activity(), SensorEventListener {
         /** Photos of a folder, newest first. */
         @JavascriptInterface fun listPhotos(folder: String): String {
             val dir = File(photosDir, folder.replace(Regex("[^A-Za-z0-9_-]"), ""))
-            val names = dir.listFiles { f -> f.name.endsWith(".jpg") }?.sortedByDescending { it.lastModified() }?.map { it.name } ?: emptyList()
+            val names = dir.listFiles { f -> f.name.endsWith(".jpg") }?.map { it.lastModified() to it.name }?.sortedByDescending { it.first }?.map { it.second } ?: emptyList()
             return org.json.JSONArray(names).toString()
         }
 
@@ -1256,7 +1401,7 @@ class MainActivity : Activity(), SensorEventListener {
         @JavascriptInterface fun geminiAsk(id: Int, body: String) {
             Thread { emit("gemini", Gemini.ask(this@MainActivity, body).put("id", id)) }.start()
         }
-        @JavascriptInterface fun stopSpeaking() { tts?.stop() }
+        @JavascriptInterface fun stopSpeaking() { main.post { ttsQueue = null; tts?.stop() } }
         @JavascriptInterface fun speaking(): Boolean = tts?.isSpeaking == true
 
         /** Volume of "music" (media) or "notification" (notifications + ringtone): { level, max }. */
